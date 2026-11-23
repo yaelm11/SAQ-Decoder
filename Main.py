@@ -175,8 +175,17 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
     t = time.time()
     #################
     if args.code_type=='toric':
-        H_hat =GF2(np.vstack([args.code.pc_matrix.to('cpu').numpy()[:-1, :], args.code.logic_matrix.to('cpu').numpy()]))
-        H_test = args.code.pc_matrix[:-1, :]
+     pc_np = args.code.pc_matrix.to('cpu').numpy()
+     m = pc_np.shape[0]
+     if args.noise_type == 'depolarization':
+         keep = [i for i in range(m) if i not in (m // 2 - 1, m - 1)]
+     else:
+         keep = list(range(m - 1))
+     H_hat = GF2(np.vstack([pc_np[keep, :], args.code.logic_matrix.to('cpu').numpy()]))
+     H_test = args.code.pc_matrix[keep, :]
+    # if args.code_type=='toric':
+    #     H_hat =GF2(np.vstack([args.code.pc_matrix.to('cpu').numpy()[:-1, :], args.code.logic_matrix.to('cpu').numpy()]))
+    #     H_test = args.code.pc_matrix[:-1, :]
     elif args.code_type=='rotated_surface':
         H_hat =GF2(np.vstack([args.code.pc_matrix.to('cpu').numpy(), args.code.logic_matrix.to('cpu').numpy()]))
         H_test = args.code.pc_matrix
@@ -204,7 +213,7 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                 w_np = w.detach().cpu().numpy()
                 e_hat = logical_flipped(torch.tensor(H_hat).T.to(device), out_S)
                 if args.code_type == 'toric':
-                    s = sign_to_bin(syndrome[:, :-1]).to(device)
+                    s = sign_to_bin(syndrome[:, keep]).to(device)
                 elif args.code_type == 'rotated_surface':
                     s = sign_to_bin(syndrome).to(device)
                 logical = logits_to_logical_bits(out_L, test_loader.dataset.logic_matrix.size(1))
@@ -403,4 +412,5 @@ if __name__ == '__main__':
     logging.info(args)
 
     main(args)
+
 
