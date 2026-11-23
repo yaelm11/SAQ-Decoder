@@ -373,8 +373,8 @@ if __name__ == '__main__':
                         help='Number of samples to evaluate in the final test')
 
     args = parser.parse_args()
-    # os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    # os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
     set_seed(args.seed)
     ####################################################################
 
@@ -403,3 +403,4 @@ if __name__ == '__main__':
     logging.info(args)
 
     main(args)
+
