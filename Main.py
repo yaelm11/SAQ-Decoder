@@ -7,6 +7,10 @@ import argparse
 import logging
 import random
 import os
+# import mathplotlib
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 
 import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -257,6 +261,28 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
     logging.info(f'# of testing samples: {cum_samples_all}\n Test Time {time.time() - t} s\n')
     return test_loss_ler_logical_list, test_loss_ler_list
 
+# function that creates LER graph 
+def plot_ler_curves(ps_values, ler_logical_values, ler_stabilizer_values, args, filename="ler_vs_p.png"):
+    if len(ps_values) == 0 or len(ler_logical_values) == 0:
+        return
+
+    os.makedirs(args.path, exist_ok=True)
+    save_path = os.path.join(args.path, filename)
+
+    plt.figure(figsize=(7, 5))
+    plt.plot(ps_values, ler_logical_values, marker='o', label='Logical ER (LER_L)')
+    if ler_stabilizer_values is not None and len(ler_stabilizer_values) == len(ps_values):
+        plt.plot(ps_values, ler_stabilizer_values, marker='s', linestyle='--', label='Stabilizer / Syndrome ER (LER_S)')
+
+    plt.yscale('log')
+    plt.xlabel('Physical Error Rate (p)')
+    plt.ylabel('Error Rate (LER)')
+    plt.title(f'{args.code_type} (L={args.code_L}, {args.noise_type})')
+    plt.grid(True, which='both', linestyle=':', linewidth=0.6)
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=200)
+    plt.close()
 
 ##################################################################
 ##################################################################
@@ -334,7 +360,19 @@ def main(args):
     logging.info(">>> Final Test Data Generation Complete!")
 
     logging.info("========== Starting Final Test Phase ==========")
-    test(model, device, test_dataloader_list, ps_test, args, cum_count_lim=args.test_samples_final)
+    #test(model, device, test_dataloader_list, ps_test, args, cum_count_lim=args.test_samples_final)
+    final_ler_logical_list, final_ler_stabilizer_list = test(
+        model, device, test_dataloader_list, ps_test, args, cum_count_lim=args.test_samples_final
+    )
+    # create LER graph
+    if args.plot_ler:
+        plot_ler_curves(
+            ps_test,
+            final_ler_logical_list,
+            final_ler_stabilizer_list,
+            args,
+            filename="final_ler_curve.png",
+        )
     logging.info("========== Script Finished Successfully ==========")
 
 
@@ -380,6 +418,8 @@ if __name__ == '__main__':
                         help='Number of samples to evaluate during training epochs')
     parser.add_argument('--test_samples_final', type=int, default=100000,
                         help='Number of samples to evaluate in the final test')
+    # flag for creating LER graph (default- false)
+    parser.add_argument("--plot_ler", action="store_true", help="Plot and save LER curve after final test")
 
     args = parser.parse_args()
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
