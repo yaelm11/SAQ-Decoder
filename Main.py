@@ -228,6 +228,7 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                 ok_s = torch.all(logical_flipped(H_test.T.to(device), e0) == s)
                 ok_l = torch.all(logical_flipped(test_loader.dataset.logic_matrix, e0) == logical)
                 if not (ok_s and ok_l):
+                    print(f"DEBUG p={ps_range_test[ii]}: ok_s={ok_s.all().item()}, ok_l={ok_l.all().item()}")
                     raise RuntimeError("decoding produced an inconsistent operator")
                 # nullspace descent
                 e_final = greedy_nullspace_refine(e0, N, w_np)
