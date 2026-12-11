@@ -333,30 +333,38 @@ def main(args):
                             for ii in range(len(ps_test))]
     logging.info(">>> Test Data Generation Complete!")
     #################################
-    best_ler_log = float('inf')
-    for epoch in range(1, args.epochs + 1):
-        logging.info(f"\n{'=' * 20} EPOCH {epoch}/{args.epochs} {'=' * 20}")
-        logging.info(f"--- Epoch {epoch}: Starting Train Phase ---")
-        loss, ler_log, ler = train(model, device, train_dataloader, optimizer,
-                               epoch, LR=scheduler.get_last_lr()[0])
-        scheduler.step()
-        logging.info(f"--- Epoch {epoch}: Train Phase Complete ---")
-        torch.save(model, os.path.join(args.path, 'last_model'))
-        logging.info(f"--- Epoch {epoch}: Best Model Saved (LER_L: {best_ler_log:.3e}) ---")
-        if ler_log < best_ler_log:
-            best_ler_log = ler_log
-            torch.save(model, os.path.join(args.path, 'best_model'))
-            logging.info('Model Saved')
-        if epoch % 60 == 0 or epoch in [1, args.epochs]:
-            logging.info(f"--- Epoch {epoch}: Starting Mid-Training Test Phase ---")
-            test(model, device, test_dataloader_list, ps_test, args, cum_count_lim=args.test_samples_mid)
-            logging.info(f"--- Epoch {epoch}: Mid-Training Test Phase Complete ---")
-    model = torch.load(
-        os.path.join(args.path, 'best_model'),
-        weights_only=False  # revert to the ≤2.5 default
-    ).to(device)
-    logging.info('\n>>> Best model loaded for Final Evaluation')
-    logging.info('Best model loaded')
+
+    if args.eval_only:
+        ckpt_path = args.model_path if args.model_path else os.path.join(args.path, 'best_model')
+        if not os.path.exists(ckpt_path):
+            raise FileNotFoundError(f"Saved model not found at: {ckpt_path}")
+        model = torch.load(ckpt_path, map_location=device, weights_only=False).to(device)
+        logging.info(f"\n>>> [EVAL ONLY] Loaded model from: {ckpt_path}")
+    else:
+        best_ler_log = float('inf')
+        for epoch in range(1, args.epochs + 1):
+            logging.info(f"\n{'=' * 20} EPOCH {epoch}/{args.epochs} {'=' * 20}")
+            logging.info(f"--- Epoch {epoch}: Starting Train Phase ---")
+            loss, ler_log, ler = train(model, device, train_dataloader, optimizer,
+                                   epoch, LR=scheduler.get_last_lr()[0])
+            scheduler.step()
+            logging.info(f"--- Epoch {epoch}: Train Phase Complete ---")
+            torch.save(model, os.path.join(args.path, 'last_model'))
+            logging.info(f"--- Epoch {epoch}: Best Model Saved (LER_L: {best_ler_log:.3e}) ---")
+            if ler_log < best_ler_log:
+                best_ler_log = ler_log
+                torch.save(model, os.path.join(args.path, 'best_model'))
+                logging.info('Model Saved')
+            if epoch % 60 == 0 or epoch in [1, args.epochs]:
+                logging.info(f"--- Epoch {epoch}: Starting Mid-Training Test Phase ---")
+                test(model, device, test_dataloader_list, ps_test, args, cum_count_lim=args.test_samples_mid)
+                logging.info(f"--- Epoch {epoch}: Mid-Training Test Phase Complete ---")
+        model = torch.load(
+            os.path.join(args.path, 'best_model'),
+            weights_only=False  # revert to the ≤2.5 default
+        ).to(device)
+        logging.info('\n>>> Best model loaded for Final Evaluation')
+        logging.info('Best model loaded')
     ps_test = np.linspace(0.01, 0.2, 18)
     if args.noise_type == 'depolarization':
         ps_test = np.linspace(0.05, 0.2, 18)
@@ -429,6 +437,12 @@ if __name__ == '__main__':
     # flag for creating LER graph (default- false)
     parser.add_argument("--plot_ler", action="store_true", help="Plot and save LER curve after final test")
 
+    # for test only (no train)
+    parser.add_argument('--eval_only', action='store_true',
+                        help='Skip training and run final test on an existing saved model')
+    parser.add_argument('--model_path', type=str, default=None,
+                        help='Path to saved model file (e.g., .../best_model) for eval_only')
+
     args = parser.parse_args()
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
     os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
@@ -445,10 +459,13 @@ if __name__ == '__main__':
     code.code_type = args.code_type
     args.code = code
     ####################################################################
-    model_dir = os.path.join('Final_Results_SAQ_Decoder', args.code_type,
-                             'Code_L_' + str(args.code_L),
-                             f'noise_model_{args.noise_type}',
-                             datetime.now().strftime("%d_%m_%Y_%H_%M_%S"))
+    if args.eval_only and args.model_path:
+        model_dir = os.path.dirname(os.path.abspath(args.model_path))
+    else:
+        model_dir = os.path.join('Final_Results_SAQ_Decoder', args.code_type,
+                                 'Code_L_' + str(args.code_L),
+                                 f'noise_model_{args.noise_type}',
+                                 datetime.now().strftime("%d_%m_%Y_%H_%M_%S"))
     os.makedirs(model_dir, exist_ok=True)
     args.path = model_dir
     handlers = [
