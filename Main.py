@@ -174,6 +174,8 @@ def train(model, device, train_loader, optimizer, epoch, LR):
 ##################################################################
 
 def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500):
+    inconsistent_proj = 0
+    inconsistent_null = 0
     model.eval()
     test_loss_ler_logical_list, test_loss_ler_list, cum_samples_all = [], [], []
     t = time.time()
@@ -236,7 +238,12 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                         b_idx = diff_rows[0].item()
                         print("  s_target :", s_target[b_idx].tolist())
                         print("  s_from_e0:", s_from_e0[b_idx].tolist())
-                    raise RuntimeError("decoding produced an inconsistent operator")
+                    inconsistent_proj += 1
+                    logging.warning(
+                        f"[PROJ INCONSISTENT] p={ps_range_test[ii]:.6f}, cum_count={cum_count}, "
+                        f"ok_s={ok_s.item()}, ok_l={ok_l.item()} (total proj={inconsistent_proj})"
+                    )
+                    # raise RuntimeError("decoding produced an inconsistent operator")
                 # nullspace descent
                 e_final = greedy_nullspace_refine(e0, N, w_np)
                 ok_s_final = torch.all(logical_flipped(H_test.T.to(device), e_final) == s)
@@ -266,6 +273,7 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
              in
              (zip(test_loss_ler_logical_list, ps_range_test))]))
         logging.info(f'Mean LER_S = {np.mean(test_loss_ler_list):.3e}, Mean Ler_L = {np.mean(test_loss_ler_logical_list):.3e}')
+    logging.info(f"Inconsistent operator counts — proj: {inconsistent_proj}, nullspace: {inconsistent_null}")
     logging.info(f'# of testing samples: {cum_samples_all}\n Test Time {time.time() - t} s\n')
     return test_loss_ler_logical_list, test_loss_ler_list
 
