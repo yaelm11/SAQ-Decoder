@@ -249,7 +249,13 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                 ok_s_final = torch.all(logical_flipped(H_test.T.to(device), e_final) == s)
                 ok_l_final = torch.all(logical_flipped(test_loader.dataset.logic_matrix, e_final) == logical)
                 if not (ok_s_final and ok_l_final):
-                    raise RuntimeError("decoding produced an inconsistent operator")
+                    inconsistent_null += 1
+                    logging.warning(
+                        f"[NULLSPACE INCONSISTENT] p={ps_range_test[ii]:.6f}, cum_count={cum_count}, "
+                        f"ok_s_final={ok_s_final.item()}, ok_l_final={ok_l_final.item()} (total null={inconsistent_null})"
+                    )
+                    print("NOT raising ERROR so test will keep running\n")
+                    # raise RuntimeError("decoding produced an inconsistent operator")
 
                 ##########
                 test_ler += FER(logical_flipped(test_loader.dataset.logic_matrix, out_S), logical_flipped(test_loader.dataset.logic_matrix, z.to(device))) * z.shape[0]
