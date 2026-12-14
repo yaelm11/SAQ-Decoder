@@ -180,15 +180,23 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
     test_loss_ler_logical_list, test_loss_ler_list, cum_samples_all = [], [], []
     t = time.time()
     #################
-    if args.code_type=='toric':
-     pc_np = args.code.pc_matrix.to('cpu').numpy()
-     m = pc_np.shape[0]
-     if args.noise_type == 'depolarization':
-         keep = [i for i in range(m) if i not in (m // 2 - 1, m - 1)]
-     else:
-         keep = list(range(m - 1))
-     H_hat = GF2(np.vstack([pc_np[keep, :], args.code.logic_matrix.to('cpu').numpy()]))
-     H_test = args.code.pc_matrix[keep, :]
+    ## new condition to take independent rows in matrix and not just remove last and middle
+    if args.code_type == 'toric':
+        pc_np = args.code.pc_matrix.to('cpu').numpy()
+        logic_np = args.code.logic_matrix.to('cpu').numpy()
+        m = pc_np.shape[0]
+        if args.noise_type == 'depolarization' and m % 2 == 0:
+            half = m // 2
+            _, idx_z = select_independent_rows_gf2(pc_np[:half, :])
+            _, idx_x = select_independent_rows_gf2(pc_np[half:, :])
+            indep_stab_idx = idx_z + [half + i for i in idx_x]
+        else:
+            _, indep_stab_idx = select_independent_rows_gf2(pc_np)
+
+        H_hat_rows, _ = select_independent_rows_gf2(np.vstack([pc_np[indep_stab_idx, :], logic_np]))
+        H_hat = GF2(H_hat_rows)
+        H_test = args.code.pc_matrix
+
     # if args.code_type=='toric':
     #     H_hat =GF2(np.vstack([args.code.pc_matrix.to('cpu').numpy()[:-1, :], args.code.logic_matrix.to('cpu').numpy()]))
     #     H_test = args.code.pc_matrix[:-1, :]
@@ -218,20 +226,29 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                 w = -torch.log(p / (1 - p))
                 w_np = w.detach().cpu().numpy()
                 e_hat = logical_flipped(torch.tensor(H_hat).T.to(device), out_S)
+                # if args.code_type == 'toric':
+                #     s = sign_to_bin(syndrome[:, keep]).to(device)
+                # elif args.code_type == 'rotated_surface':
+                #     s = sign_to_bin(syndrome).to(device)
+                # logical = logits_to_logical_bits(out_L, test_loader.dataset.logic_matrix.size(1))
+
                 if args.code_type == 'toric':
-                    s = sign_to_bin(syndrome[:, keep]).to(device)
+                    s_proj = sign_to_bin(syndrome[:, indep_stab_idx]).to(device)
+                    s_full = sign_to_bin(syndrome).to(device)
                 elif args.code_type == 'rotated_surface':
-                    s = sign_to_bin(syndrome).to(device)
+                    s_proj = sign_to_bin(syndrome).to(device)
+                    s_full = s_proj
                 logical = logits_to_logical_bits(out_L, test_loader.dataset.logic_matrix.size(1))
 
+
                 # projection
-                y = torch.cat([s, logical], dim=1) + e_hat % 2
+                y = torch.cat([s_proj, logical], dim=1) + e_hat % 2
                 e0 = (logical_flipped(torch.tensor(B).T.to(device), y) + out_S) % 2
-                ok_s = torch.all(logical_flipped(H_test.T.to(device), e0) == s)
+                ok_s = torch.all(logical_flipped(H_test.T.to(device), e0) == s_full)
                 ok_l = torch.all(logical_flipped(test_loader.dataset.logic_matrix, e0) == logical)
                 if not (ok_s and ok_l):
                     s_from_e0 = logical_flipped(H_test.T.to(device), e0).int()
-                    s_target = s.int()
+                    s_target = s_full.int()
                     diff_rows = torch.where((s_from_e0 != s_target).any(dim=1))[0]
                     print(f"DEBUG p={ps_range_test[ii]}: ok_s={ok_s.item()}, ok_l={ok_l.item()}, n_bad={len(diff_rows)}")
                     if len(diff_rows) > 0:
@@ -246,7 +263,7 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                     # raise RuntimeError("decoding produced an inconsistent operator")
                 # nullspace descent
                 e_final = greedy_nullspace_refine(e0, N, w_np)
-                ok_s_final = torch.all(logical_flipped(H_test.T.to(device), e_final) == s)
+                ok_s_final = torch.all(logical_flipped(H_test.T.to(device), e_final) == s_full)
                 ok_l_final = torch.all(logical_flipped(test_loader.dataset.logic_matrix, e_final) == logical)
                 if not (ok_s_final and ok_l_final):
                     inconsistent_null += 1

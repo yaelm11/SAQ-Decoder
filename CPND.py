@@ -45,6 +45,35 @@ def gf2_solve(A_field, b_field):
         x[col] = rhs
     return GF2(x)
 
+def select_independent_rows_gf2(rows_bin: np.ndarray) -> tuple[np.ndarray, list[int]]:
+    """
+    Selects a linearly independent subset of rows over GF(2) while preserving row order.
+    Returns (selected_rows_uint8, selected_indices).
+    """
+    arr = np.asarray(rows_bin, dtype=np.uint8)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.shape[0] == 0:
+        return np.zeros((0, arr.shape[1]), dtype=np.uint8), []
+
+    selected_idx: list[int] = []
+    basis_rows: list[np.ndarray] = []
+
+    for idx, row in enumerate(arr):
+        cand = row.copy() & 1
+        # Reduce candidate against existing pivot basis rows over GF(2)
+        for b in basis_rows:
+            pivot_col = int(np.flatnonzero(b)[0])
+            if cand[pivot_col] == 1:
+                cand ^= b
+        ones = np.flatnonzero(cand)
+        if ones.size > 0:
+            # Normalize leading entry to 1 and store as a new basis row
+            basis_rows.append(cand)
+            selected_idx.append(int(idx))
+
+    return arr[selected_idx], selected_idx
+
 def exact_left_inverse(H_hat):
     r, n = H_hat.shape
     I_r  = GF2.Identity(r)
@@ -108,3 +137,4 @@ def greedy_nullspace_refine(e0_t, N, w):
             sign[mask][:, v] *= -1
 
     return e.int()
+
