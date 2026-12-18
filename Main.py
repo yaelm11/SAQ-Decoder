@@ -1,5 +1,14 @@
 """
 Implementation of "SAQ: Stabilizer-Aware Quantum Error Correction Decoder"
+
+High-level Pipeline Overview:
+    1. Parse CLI arguments (code type, lattice size L, noise model, training/model hyperparameters).
+    2. Set random seeds for reproducibility and construct the quantum code matrices (H, L).
+    3. Create a timestamped output directory and configure logging (file + stdout).
+    4. Run `main(args)` to initialize the SAQ_Transformer model, optimizer, scheduler, and datasets.
+    5. Train across epochs while saving `last_model` (every epoch) and `best_model` (best training LER_L).
+    6. Perform mid-training evaluations using the CPND (GF(2) projection + nullspace refinement) pipeline.
+    7. Reload `best_model`, evaluate on an 18-point physical error rate grid, and optionally plot LER curves.
 """
 
 from __future__ import print_function
@@ -18,6 +27,7 @@ from torch.utils.data import DataLoader
 from torch.utils import data
 from datetime import datetime
 
+# Local project modules
 from Codes import *
 from CPND import *
 from Model import SAQ_Transformer
@@ -29,6 +39,18 @@ GF2 = galois.GF(2)
 ##################################################################
 
 def set_seed(seed=42):
+    """
+    Fix random seeds across Python, PyTorch (CPU & CUDA), and NumPy for reproducibility.
+
+    Parameters
+    ----------
+    seed : int, optional
+        The seed value to initialize all pseudo-random number generators (default is 42).
+
+    Returns
+    -------
+    None
+    """
     random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
@@ -36,8 +58,40 @@ def set_seed(seed=42):
 
 
 ##################################################################
+# create noise
+##################################################################
+
 class QECC_Dataset(data.Dataset):
+    """
+    On-the-fly synthetic PyTorch Dataset for Quantum Error Correction Codes (QECC).
+
+    Samples noise to generate quantum error vectors z and computes their corresponding stabilizer syndromes.
+
+    Generates random physical error vectors `z` according to either an independent
+    bit-flip noise model or a depolarizing noise model, and computes their corresponding
+    stabilizer syndromes in sign representation ({+1, -1}).
+    """
+
     def __init__(self, code, ps, len, args):
+        """
+        Initialize the QECC dataset.
+
+        Parameters
+        ----------
+        code : Code
+            Code object containing `pc_matrix` (parity-check/stabilizer matrix H)
+            and `logic_matrix` (logical operators matrix L).
+        ps : sequence of float
+            List/array of physical error rates `p` to sample from uniformly.
+        len : int
+            Virtual length of the dataset (number of samples generated per epoch/pass).
+        args : argparse.Namespace
+            CLI arguments namespace; uses `args.noise_type` to select the noise model.
+
+        Returns
+        -------
+        None
+        """
         self.code = code
         self.ps = ps
         self.len = len
@@ -48,15 +102,61 @@ class QECC_Dataset(data.Dataset):
         self.args = args
 
     def independent_noise(self, pp=None):
+        """
+        Sample an independent (i.i.d.) binary error vector.
+
+        Each physical qubit/error position flips independently with probability `pp`.
+
+        Parameters
+        ----------
+        pp : float, optional
+            Physical error probability. If None, sampled uniformly from `self.ps`.
+
+        Returns
+        -------
+        np.ndarray
+            1D binary array of shape (num_error_bits,) with values in {0, 1}.
+        """
+
         pp = random.choice(self.ps) if pp is None else pp
         return np.random.binomial(1, pp, self.pc_matrix.shape[0])
 
     def depolarization_noise(self, pp=None):
-        ## See original noise definition in https://github.com/Krastanov/neural-decoder/
+        """
+        Sample a depolarizing noise vector for CSS codes (X, Z, or Y=XZ errors).
+
+        Follows the definition from https://github.com/Krastanov/neural-decoder/.
+        For each qubit, X, Z, and Y (both X and Z) each occur with probability pp / 3.
+        Re-samples until at least one non-zero error occurs (avoids all-zero trivial samples).
+
+        Parameters
+        ----------
+        pp : float, optional
+            Total depolarizing error probability. If None, sampled uniformly from `self.ps`.
+
+        Returns
+        -------
+        np.ndarray
+            1D float array of shape (2 * n_qubits,) concatenating Z-flips and X-flips in {0.0, 1.0}.
+        """
+
         pp = random.choice(self.ps) if pp is None else pp
         out_dimZ = out_dimX = self.pc_matrix.shape[0] // 2
 
         def makeflips(q):
+            """
+            Draw one realization of depolarizing flips with total probability q.
+
+            Parameters
+            ----------
+            q : float
+                Total depolarizing probability (split equally into q/3 for X, Z, and Y).
+
+            Returns
+            -------
+            np.ndarray
+                Binary array of dtype 'b' containing X/Z flip indicators.
+            """
             q = q / 3.
             flips = np.zeros((out_dimZ + out_dimX,), dtype=np.dtype('b'))
             rand = np.random.rand(out_dimZ or out_dimX)
@@ -77,6 +177,24 @@ class QECC_Dataset(data.Dataset):
         return flips * 1.
 
     def __getitem__(self, index):
+        """
+        Generate a single (codeword, error, noisy_signal, magnitude, syndrome) sample.
+
+        Parameters
+        ----------
+        index : int
+            Sample index (unused since noise is sampled dynamically on the fly).
+
+        Returns
+        -------
+        tuple of torch.Tensor
+            (x, z, y, ones, syndrome) all cast to float:
+            - x : all-zero codeword tensor
+            - z : sampled binary error vector
+            - y : sign-mapped codeword + noise
+            - ones : unit-magnitude placeholder tensor (magnitude * 0 + 1)
+            - syndrome : syndrome vector s = (z @ H^T) mod 2 mapped to {+1, -1}
+        """
         x = self.zero_cw
         pp = random.choice(self.ps)
 
@@ -93,15 +211,63 @@ class QECC_Dataset(data.Dataset):
 
 
 ##################################################################
+# class to handle derivative of sign function in backpropogation 
 ##################################################################
 class Binarization(torch.autograd.Function):
+    """
+    Straight-Through Estimator (STE) for `torch.sign`.
+
+    Because `sign` has zero derivative almost everywhere, standard backpropagation
+    cannot flow through it. This wrapper uses the true sign in the forward pass,
+    but approximates its derivative in the backward pass as a pass-through (1)
+    inside [-1, 1] and 0 outside.
+    """
+
+    # Forward pass: Feeds the input (e.g., syndrome) through the network layer by layer
+    # to compute predictions (out_S, out_L, out_LP) and evaluate the loss measuring
+    # how far the predictions are from the target.
+
     @staticmethod
     def forward(ctx, input):
+        """
+        Compute element-wise sign of the input and save it for backward gradient clipping.
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function.FunctionCtx
+            Context object for storing tensors between forward and backward passes.
+        input : torch.Tensor
+            Continuous input tensor.
+
+        Returns
+        -------
+        torch.Tensor
+            Tensor containing element-wise signs ({-1, 0, +1}).
+        """
         ctx.save_for_backward(input)
         return torch.sign(input)
 
+    # Backward pass (loss.backward()): Computes gradients of the loss with respect to
+    # the network parameters via the chain rule (indicating the direction and magnitude
+    # to adjust each weight to reduce error); followed by optimizer.step() to update weights.
+
     @staticmethod
     def backward(ctx, grad_output):
+        """
+        Backward pass (STE): pass `grad_output` through for |input| <= 1, else 0.
+
+        Parameters
+        ----------
+        ctx : torch.autograd.function.FunctionCtx
+            Context containing the `input` saved in `forward`.
+        grad_output : torch.Tensor
+            Gradient of the loss with respect to the output of `forward`.
+
+        Returns
+        -------
+        torch.Tensor
+            Masked gradient with respect to `input`.
+        """
         x = ctx.saved_tensors
         return grad_output * (torch.abs(x[0]) <= 1)
 
@@ -110,9 +276,47 @@ def binarization(y):
     return sign_to_bin(Binarization.apply(y))
 
 def logical_flipped(L, x):
+    """
+    Compute GF(2) matrix-vector product `(x @ L) mod 2`.
+
+    Used both for computing logical flip bits (with `L = logic_matrix^T`)
+    and for computing syndromes / projections (with `L = H^T` or `L = B^T`).
+
+    Parameters
+    ----------
+    L : torch.Tensor
+        Matrix operand over GF(2) (e.g., transposed logical or parity-check matrix).
+    x : torch.Tensor
+        Batch of binary vectors (e.g., error vectors or predictions) of shape [B, n].
+
+    Returns
+    -------
+    torch.Tensor
+        Binary product modulo 2 of shape [B, k].
+    """
+
     return torch.matmul(x.float(), L.float()) % 2
 
 def diff_GF2_mul(H, x):
+    """
+    Differentiable approximation of GF(2) multiplication using sign-product representation.
+
+    Maps binary {0, 1} values to {+1, -1} so that XOR corresponds to multiplication,
+    then maps the product back to {0, 1}.
+
+    Parameters
+    ----------
+    H : torch.Tensor
+        Parity-check or transformation matrix (in {0, 1} or {+1, -1}).
+    x : torch.Tensor
+        Batch of binary vectors of shape [B, n].
+
+    Returns
+    -------
+    torch.Tensor
+        Resulting binary tensor mapped back from sign products.
+    """
+
     H_bin = sign_to_bin(H) if -1 in H else H
     x_bin = x
 
@@ -128,22 +332,62 @@ def _bits_to_index(bits: torch.Tensor) -> torch.Tensor:
 ##################################################################
 
 def train(model, device, train_loader, optimizer, epoch, LR):
+    """
+    Run one full training epoch over `train_loader`.
+
+    Performs forward pass through `SAQ_Transformer`, computes the three weighted loss terms
+    returned by `model.module.loss(...)`, backpropagates, updates weights, and logs
+    both logical-class error rate (`LER_L`) and stabilizer-prediction error rate (`LER_S`).
+
+    Parameters
+    ----------
+    model : torch.nn.DataParallel
+        The SAQ_Transformer model wrapped in DataParallel.
+    device : torch.device
+        Target device (`cuda` or `cpu`).
+    train_loader : torch.utils.data.DataLoader
+        DataLoader yielding batches of (x, z, y, ones, syndrome).
+    optimizer : torch.optim.Optimizer
+        Optimizer instance (Adam).
+    epoch : int
+        Current 1-based epoch index (used for logging).
+    LR : float
+        Current learning rate (used for logging).
+
+    Returns
+    -------
+    tuple of float
+        (avg_loss, avg_ler_L, avg_ler_S) averaged over all samples in the epoch.
+    """
+
     model.train()
     cum_loss = cum_ler_L = cum_ler_S = cum_samples = 0
     cum_loss1 = cum_loss2 = cum_loss3 = 0
     t = time.time()
     for batch_idx, (x, z, _, _, syndrome) in enumerate(train_loader):
         syndrome = syndrome.to(device)
+        # Forward pass outputs:
+        #   out_S  : predicted physical error logits
+        #   out_L  : predicted logical class logits
+        #   out_LP : auxiliary logical prior outputs
+        # logits- raw values, before sigmoid/ softmax
         out_S, out_L, out_LP = model(syndrome)
+        # Three loss terms returned by model.module.loss(out_S, out_L, out_LP, z):
+        #  loss1: entropy / distribution regularization term controlling prediction uncertainty/spread.   
+        #  loss2: logical-prior loss guiding the auxiliary logical prior head (out_LP).
+        #  loss3: logical-class / code-consistency loss supervising the logical classification head (out_L).
         loss1, loss2, loss3 = model.module.loss(out_S, out_L, out_LP, z.to(device))
 
-
-        ###########
+        # Weighted combination of the three loss components
         loss = args.lambda_loss_ent * loss1 + args.lambda_loss_lp * loss2 + args.lambda_loss_lc * loss3
         model.zero_grad()
         loss.backward()
+        # updating weights
         optimizer.step()
-        ###
+        
+        # Compute training metrics:
+        #   LER_L: fraction of samples where predicted logical class != true logical class
+        #   LER_S: Frame Error Rate (FER) of logical bits inferred from binarized out_S
         out_S = sign_to_bin(torch.sign(out_S))
         pred_class = out_L.argmax(dim=1)
         true_class = _bits_to_index(logical_flipped(train_loader.dataset.logic_matrix, z.to(device)))
@@ -174,8 +418,41 @@ def train(model, device, train_loader, optimizer, epoch, LR):
 ##################################################################
 
 def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500):
+<<<<<<< HEAD
     inconsistent_proj = 0
     inconsistent_null = 0
+=======
+    """
+    Evaluate the decoder across a list of physical error rates `ps_range_test` with CPND checks.
+
+    For each error rate `p`, repeatedly draws batches until `cum_count > cum_count_lim`,
+    runs the model, and applies CPND (GF(2) projection onto an operator `e0` matching both
+    syndrome `s` and predicted logical bits `logical`, followed by greedy nullspace refinement
+    to obtain `e_final`). Raises a RuntimeError if syndrome or logical consistency fails.
+
+    Parameters
+    ----------
+    model : torch.nn.DataParallel
+        Trained SAQ_Transformer model wrapped in DataParallel.
+    device : torch.device
+        Target device (`cuda` or `cpu`).
+    test_loader_list : list of torch.utils.data.DataLoader
+        One DataLoader per physical error rate in `ps_range_test`.
+    ps_range_test : sequence of float
+        Physical error rates corresponding to `test_loader_list`.
+    args : argparse.Namespace
+        CLI arguments namespace containing code metadata (`code_type`, `noise_type`, `code`).
+    cum_count_lim : int, optional
+        Minimum cumulative number of samples to evaluate per error rate `p` (default is 500).
+
+    Returns
+    -------
+    tuple of list
+        (test_loss_ler_logical_list, test_loss_ler_list):
+        - test_loss_ler_logical_list : average LER_L for each p
+        - test_loss_ler_list : average LER_S for each p
+    """
+>>>>>>> f7b20ff (naama/add_doc_strings_part1)
     model.eval()
     test_loss_ler_logical_list, test_loss_ler_list, cum_samples_all = [], [], []
     t = time.time()
@@ -332,6 +609,7 @@ def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logging.info(f">>> PyTorch is using device: {device} <<<")
     args.code.logic_matrix = args.code.logic_matrix.to(device)
+    # pc_matrix is a binary table the rows are parity checks and the columns are physical quibits
     args.code.pc_matrix = args.code.pc_matrix.to(device)
     code = args.code
 
