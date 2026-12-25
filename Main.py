@@ -642,7 +642,7 @@ def main(args):
     --------------
     1. Select compute device (CUDA if available, else CPU) and move code matrices to it.
     2. Instantiate `SAQ_Transformer`, wrap in `DataParallel`, and create Adam optimizer + CosineAnnealingLR.
-    3. Build a 9-point physical error rate grid for training and mid-training DataLoaders.
+    3. Build a 9-point grid of physical error probabilities (p) over the configured range
     4. Loop over epochs 1..`args.epochs`:
        - Call `train(...)` and step the LR scheduler.
        - Save `last_model` every epoch; save `best_model` whenever training `ler_log` improves.
@@ -659,7 +659,7 @@ def main(args):
     -------
     None
     """
-    
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logging.info(f">>> PyTorch is using device: {device} <<<")
     args.code.logic_matrix = args.code.logic_matrix.to(device)
@@ -668,6 +668,7 @@ def main(args):
     code = args.code
 
     #################################
+    # Model, optimizer, and cosine learning-rate scheduler setup
     model = SAQ_Transformer(args, dropout=0).to(device)
     model = torch.nn.DataParallel(model)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -677,6 +678,7 @@ def main(args):
     logging.info(model)
     logging.info(f'# of Parameters: {np.sum([np.prod(p.shape) for p in model.parameters()])}')
     #################################
+    # Training and mid-training evaluation error-rate grid (9 points)
     ps_test = np.linspace(args.lower_phy_err, args.upper_phy_err, 9)
     if args.noise_type == 'depolarization':
         ps_test = np.linspace(0.05, args.upper_phy_err, 9)
