@@ -370,7 +370,7 @@ def train(model, device, train_loader, optimizer, epoch, LR):
         #   out_S  : predicted physical error logits
         #   out_L  : predicted logical class logits
         #   out_LP : auxiliary logical prior outputs
-        # logits- raw values, before sigmoid/ softmax
+        # logits- raw values, before sigmoid/softmax
         out_S, out_L, out_LP = model(syndrome)
         # Three loss terms returned by model.module.loss(out_S, out_L, out_LP, z):
         #  loss1: entropy / distribution regularization term controlling prediction uncertainty/spread.   
@@ -418,17 +418,17 @@ def train(model, device, train_loader, optimizer, epoch, LR):
 ##################################################################
 
 def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500):
-<<<<<<< HEAD
-    inconsistent_proj = 0
-    inconsistent_null = 0
-=======
     """
-    Evaluate the decoder across a list of physical error rates `ps_range_test` with CPND checks.
+    Evaluate the decoder across a list of physical error rates `ps_range_test` with CPND (Closest-Point Nullspace Decoding) checks.
 
     For each error rate `p`, repeatedly draws batches until `cum_count > cum_count_lim`,
     runs the model, and applies CPND (GF(2) projection onto an operator `e0` matching both
     syndrome `s` and predicted logical bits `logical`, followed by greedy nullspace refinement
     to obtain `e_final`). Raises a RuntimeError if syndrome or logical consistency fails.
+
+    CPND (Closest-Point Nullspace Decoding): GF(2) post-processing that projects the neural
+    decoder's prediction onto an operator matching both the syndrome and logical class, then
+    refines it within the nullspace to lower weighted cost.
 
     Parameters
     ----------
@@ -452,11 +452,15 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
         - test_loss_ler_logical_list : average LER_L for each p
         - test_loss_ler_list : average LER_S for each p
     """
->>>>>>> f7b20ff (naama/add_doc_strings_part1)
+
+    inconsistent_proj = 0
+    inconsistent_null = 0
     model.eval()
     test_loss_ler_logical_list, test_loss_ler_list, cum_samples_all = [], [], []
     t = time.time()
     #################
+    # Build full-rank stacked parity-check + logical matrix H_hat over GF(2).
+    # For toric codes, redundant stabilizer row(s) are dropped so H_hat has full row rank.
     ## new condition to take independent rows in matrix and not just remove last and middle
     if args.code_type == 'toric':
         pc_np = args.code.pc_matrix.to('cpu').numpy()
@@ -482,6 +486,7 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
         H_test = args.code.pc_matrix
     else:
         raise ValueError("Unrecognized Code Type")
+    # Compute exact GF(2) left-inverse B (H_hat @ B = I) and nullspace basis N of H_hat
     B = exact_left_inverse(H_hat)
     assert (H_hat @ B == np.identity(H_hat.shape[0])).all(), "Left-inverse check failed"
     N = kernel_basis(H_hat)
@@ -519,11 +524,13 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
 
 
                 # projection
+                # Step 1: Project onto an initial operator `e0` satisfying H_test e0 = s and L e0 = logical
                 y = torch.cat([s_proj, logical], dim=1) + e_hat % 2
                 e0 = (logical_flipped(torch.tensor(B).T.to(device), y) + out_S) % 2
                 ok_s = torch.all(logical_flipped(H_test.T.to(device), e0) == s_full)
                 ok_l = torch.all(logical_flipped(test_loader.dataset.logic_matrix, e0) == logical)
                 if not (ok_s and ok_l):
+                    # Diagnostic dump when e0 violates syndrome or logical consistency
                     s_from_e0 = logical_flipped(H_test.T.to(device), e0).int()
                     s_target = s_full.int()
                     diff_rows = torch.where((s_from_e0 != s_target).any(dim=1))[0]
@@ -539,6 +546,7 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
                     )
                     # raise RuntimeError("decoding produced an inconsistent operator")
                 # nullspace descent
+                # Step 2: Refine `e0` within the nullspace N to minimize cost w_np without changing (s, logical)
                 e_final = greedy_nullspace_refine(e0, N, w_np)
                 ok_s_final = torch.all(logical_flipped(H_test.T.to(device), e_final) == s_full)
                 ok_l_final = torch.all(logical_flipped(test_loader.dataset.logic_matrix, e_final) == logical)
@@ -579,6 +587,27 @@ def test(model, device, test_loader_list, ps_range_test, args, cum_count_lim=500
 
 # function that creates LER graph 
 def plot_ler_curves(ps_values, ler_logical_values, ler_stabilizer_values, args, filename="ler_vs_p.png"):
+    """
+    Plot and save Logical Error Rate (LER_L) and Stabilizer Error Rate (LER_S) vs. p on a log-y scale.
+
+    Parameters
+    ----------
+    ps_values : sequence of float
+        Physical error rates plotted on the x-axis.
+    ler_logical_values : sequence of float
+        Logical error rates (LER_L) plotted on the y-axis.
+    ler_stabilizer_values : sequence of float or None
+        Stabilizer/syndrome error rates (LER_S) plotted on the y-axis if length matches `ps_values`.
+    args : argparse.Namespace
+        CLI arguments namespace providing `path`, `code_type`, `code_L`, and `noise_type`.
+    filename : str, optional
+        Output PNG filename inside `args.path` (default is "ler_vs_p.png").
+
+    Returns
+    -------
+    None
+    """
+
     if len(ps_values) == 0 or len(ler_logical_values) == 0:
         return
 
@@ -606,6 +635,31 @@ def plot_ler_curves(ps_values, ler_logical_values, ler_stabilizer_values, args, 
 
 
 def main(args):
+    """
+    End-to-end orchestration of training, mid-training testing, final evaluation, and plotting.
+
+    Execution Flow
+    --------------
+    1. Select compute device (CUDA if available, else CPU) and move code matrices to it.
+    2. Instantiate `SAQ_Transformer`, wrap in `DataParallel`, and create Adam optimizer + CosineAnnealingLR.
+    3. Build a 9-point physical error rate grid for training and mid-training DataLoaders.
+    4. Loop over epochs 1..`args.epochs`:
+       - Call `train(...)` and step the LR scheduler.
+       - Save `last_model` every epoch; save `best_model` whenever training `ler_log` improves.
+       - Run `test(...)` with `test_samples_mid` at epochs 1, multiples of 60, and the final epoch.
+    5. Load `best_model` (`weights_only=False`) and evaluate on an 18-point `p` grid with `test_samples_final`.
+    6. If `args.plot_ler` is enabled, save `final_ler_curve.png` to `args.path`.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed CLI arguments including initialized `args.code` and output directory `args.path`.
+
+    Returns
+    -------
+    None
+    """
+    
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logging.info(f">>> PyTorch is using device: {device} <<<")
     args.code.logic_matrix = args.code.logic_matrix.to(device)
